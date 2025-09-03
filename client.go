@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"log"
 	"net/http"
 	"time"
@@ -17,7 +19,12 @@ type Client struct {
 }
 
 const (
-	pongWait       = 60 * time.Second
+	writeWait = 10 * time.Second
+	// Send ping to peer with this period. Must be less than pongWait
+	pingPeriod = (pongWait * 9) / 10
+	//Time allowed to read the next pong message from the peer.
+	pongWait = 60 * time.Second
+	// Maximum message size allowed from peer
 	maxMessageSize = 512
 )
 
@@ -69,11 +76,49 @@ func (c *Client) readPump() {
 			}
 			break
 		}
-		msg := 
-		c.hub.broadcast <- &Message(ClientID: c.id, Text: text)
+		msg := &WSmessage{}
+		reader := bytes.NewReader(text)
+		decoder := json.NewDecoder(reader)
+		err = decoder.Decode(msg)
+		if err != nil {
+			log.Printf("error: %v", err)
+		}
+
+		c.hub.broadcast <- &Message{ClientID: c.id, Text: msg.Text}
 	}
 }
 
 func (c *Client) writePump() {
+	ticker := time.NewTicker(pingPeriod)
+	defer func() {
+		c.conn.Close()
+	}()
+	for {
+		select {
+		case msg, ok := <-c.send:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if !ok {
+				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
+				return
+			}
 
+			w, err := c.conn.NextWriter(websocket.TextMessage)
+			if err != nil {
+				return
+			}
+			w.Write(msg)
+			n := len(c.send)
+			for i := 0; i < n; i++ {
+				w.Write(msg)
+			}
+			if err := w.Close(); err != nil {
+				return
+			}
+		case <-ticker.C:
+			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
 }
